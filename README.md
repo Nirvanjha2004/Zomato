@@ -4,34 +4,95 @@ High-performance real-time geospatial optimization matching mechanics built on N
 
 ## System Architecture Blueprint
 
-```text
-  [ Incoming HTTP Order ] 
-             │
-             ▼
-     ┌───────────────┐
-     │  Fastify API  │ ──(Stream Metrics)──> [ GET /events (SSE Connection) ]
-     └───────────────┘
-             │
-      (GEOSEARCH Index)
-             │
-             ▼
-     ┌───────────────┐
-     │  Redis 7 GEO  │ ──(Find nearby active riders within <5km radius)
-     └───────────────┘
-             │
-   (Direction Check Matrix)
-             │
-             ▼
-  ┌─────────────────────┐
-  │ Batch Vector Engine │ ──(Compute dot product cos(θ) for multi-order matching)
-  └─────────────────────┘
-             │
-    (DB State Mutation)
-             │
-             ▼
-    ┌─────────────────┐
-    │  PostgreSQL 15  │ ──(ACID transactional table commits via Prisma)
-    └─────────────────┘
+### High-Level Overview
+
+```mermaid
+graph TB
+    Client["Client / k6 Load Tester<br/>POST /orders"] --> Fastify["Fastify API<br/>Node.js + Zod Validation"]
+    Simulator["Rider Simulator<br/>Drifts GPS every 3s"] --> Redis
+    Simulator --> Postgres
+
+    Fastify --> Redis["Redis 7 GEO<br/>riders_geo Sorted Set<br/>O(log N) Skiplist"]
+    Fastify --> BatchEngine["Batch Vector Engine<br/>cos(θ) > 0.5 → 60° Window"]
+    Fastify --> Postgres["PostgreSQL 15 + Prisma<br/>ACID Transactions"]
+    
+    Redis -- "GEOSEARCH 5km COUNT 20" --> Fastify
+    BatchEngine -- "Batch Candidate?" --> Fastify
+    Postgres -- "Rider Profiles + Assignment" --> Fastify
+
+    Fastify -- "PUBLISH assignment_events" --> RedisPubSub["Redis Pub/Sub"]
+    RedisPubSub -- "SSE Stream" --> Dashboard["Live Dashboard<br/>Leaflet Map + Metrics"]
+    Postgres -- "GET /metrics, /riders" --> Dashboard
+
+    style Fastify fill:#0ea5e9,stroke:#0284c7,color:#fff
+    style Redis fill:#dc2626,stroke:#991b1b,color:#fff
+    style Postgres fill:#336791,stroke:#1e3a5f,color:#fff
+    style BatchEngine fill:#f59e0b,stroke:#b45309,color:#fff
+    style Dashboard fill:#16a34a,stroke:#14532d,color:#fff
+```
+
+### Request Lifecycle (Sequence)
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant F as Fastify API
+    participant R as Redis GEO
+    participant B as Batch Engine
+    participant P as PostgreSQL
+    participant D as Dashboard (SSE)
+
+    C->>F: POST /orders {restaurant, delivery}
+    F->>P: CREATE Order (pending)
+    F->>R: GEOSEARCH FROMLONLAT BYRADIUS 5km COUNT 20 ASC
+    R-->>F: [riderIds] sorted by distance
+    F->>P: FIND riders WHERE id IN (...) AND activeOrderCount < 2
+    P-->>F: candidateRiders
+    F->>B: findBatchCandidate (busy riders, 500m + cosθ > 0.5)
+    B->>P: fetch activeOrder for each busy rider
+    B-->>F: batchedRider OR null
+    alt Batched Rider Found
+        F->>P: TRANSACTION [order→assigned, rider increment, assignment batched=true]
+    else No Batch - Free Rider Available
+        F->>P: TRANSACTION [order→assigned, rider increment, assignment batched=false]
+    else No Rider
+        F->>R: LPUSH dead_letter_queue
+        F-->>C: 200 {status: pending}
+    end
+    F->>R: PUBLISH assignment_events
+    R->>D: SSE → data: {rider, latency, is_batched}
+    F-->>C: 201 {order_id, rider_id, latency_ms}
+```
+
+### Data Flow
+
+```mermaid
+flowchart LR
+    subgraph Ingestion
+        A[Incoming Order]
+    end
+    subgraph Matching Engine
+        B[GEO Index Lookup<br/>O(log N)]
+        C[Hydrate Profiles]
+        D[Direction Check<br/>Dot Product]
+        E{Batch?}
+        F[Closest Free Rider]
+    end
+    subgraph Persistence
+        G[(PostgreSQL<br/>ACID Commit)]
+        H[(Redis<br/>GEO + PubSub)]
+    end
+    subgraph Observability
+        I[SSE /metrics]
+        J[Dashboard]
+        K[k6 Benchmark<br/>540 req/min]
+    end
+
+    A --> B --> C --> D --> E
+    E -- Yes --> G
+    E -- No --> F --> G
+    G --> H --> I --> J
+    K -.-> A
 ```
 
 ## Why This System Architecture Design Is Complex
