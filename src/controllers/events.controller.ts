@@ -1,5 +1,5 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { redisPub } from '../database/redis.service.js';
+import { redisSub } from '../database/redis.service.js';
 
 export async function eventRoutes(fastify: FastifyInstance) {
   fastify.get('/events', async (request: FastifyRequest, reply: FastifyReply) => {
@@ -14,11 +14,11 @@ export async function eventRoutes(fastify: FastifyInstance) {
       reply.raw.write(`data: ${message}\n\n`);
     };
 
-    await redisPub.subscribe('assignment_events');
-    redisPub.on('message', channelHandler);
+    await redisSub.subscribe('assignment_events');
+    redisSub.on('message', channelHandler);
 
     request.raw.on('close', async () => {
-      redisPub.off('message', channelHandler);
+      redisSub.off('message', channelHandler);
     });
   });
 }

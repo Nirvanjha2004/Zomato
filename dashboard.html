@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Zomato/Swiggy Real-Time Assignment Visualizer</title>
+    <!-- Leaflet CSS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+    <style>
+        body, html { margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #121212; color: #e0e0e0; overflow: hidden; }
+        #map { height: 100vh; width: 75%; float: right; z-index: 1; }
+        #sidebar { height: 100vh; width: 25%; float: left; padding: 20px; box-sizing: border-box; background: #1e1e1e; border-right: 1px solid #333; overflow-y: auto; display: flex; flex-direction: column; }
+        
+        h2 { margin-top: 0; color: #fff; font-size: 1.5rem; border-bottom: 2px solid #e23744; padding-bottom: 10px; }
+        
+        .card { background: #2d2d2d; padding: 15px; border-radius: 8px; margin-bottom: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .card h3 { margin: 0 0 10px 0; font-size: 1.1rem; color: #aaa; text-transform: uppercase; letter-spacing: 1px; }
+        
+        .metric-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .metric-item { display: flex; flex-direction: column; }
+        .metric-label { font-size: 0.8rem; color: #888; }
+        .metric-value { font-size: 1.5rem; font-weight: bold; color: #4caf50; }
+        .metric-value.highlight { color: #e23744; }
+        
+        button { background: #e23744; color: white; border: none; padding: 12px; font-size: 1rem; border-radius: 6px; cursor: pointer; font-weight: bold; transition: background 0.2s; width: 100%; text-transform: uppercase; margin-bottom: 10px; box-shadow: 0 4px 15px rgba(226, 55, 68, 0.4); }
+        button:hover { background: #c12b36; }
+        button:active { transform: scale(0.98); }
+
+        #events-container { flex: 1; overflow-y: auto; background: #121212; border-radius: 6px; padding: 10px; font-family: 'Courier New', Courier, monospace; font-size: 0.85rem; border: 1px solid #333; }
+        .log-entry { border-bottom: 1px dashed #333; padding: 8px 0; }
+        .log-entry:last-child { border-bottom: none; }
+        .log-time { color: #888; margin-right: 8px; }
+        .log-msg { color: #ddd; }
+        .log-highlight { color: #4caf50; font-weight: bold; }
+        
+        /* Map Custom Markers */
+        .rider-available { background-color: #4caf50; border-radius: 50%; border: 2px solid white; }
+        .rider-busy { background-color: #ff9800; border-radius: 50%; border: 2px solid white; }
+    </style>
+</head>
+<body>
+
+    <div id="sidebar">
+        <h2>Live Assignment Engine</h2>
+        
+        <div class="card">
+            <h3>Simulation Control</h3>
+            <button onclick="simulateOrder()">+ Trigger Random Order</button>
+            <p style="font-size: 0.8rem; color: #888; margin: 0; text-align: center;">Orders are injected randomly near Bangalore</p>
+        </div>
+
+        <div class="card">
+            <h3>System Telemetry</h3>
+            <div class="metric-grid" id="metrics-grid">
+                <div class="metric-item"><span class="metric-label">Total Assigned</span><span class="metric-value" id="m-assigned">-</span></div>
+                <div class="metric-item"><span class="metric-label">Batched %</span><span class="metric-value" id="m-batched">-</span></div>
+                <div class="metric-item"><span class="metric-label">Available Riders</span><span class="metric-value" id="m-avail">-</span></div>
+                <div class="metric-item"><span class="metric-label">Busy Riders</span><span class="metric-value highlight" id="m-busy">-</span></div>
+                <div class="metric-item"><span class="metric-label">p50 Latency</span><span class="metric-value" id="m-p50">-</span></div>
+                <div class="metric-item"><span class="metric-label">p99 Latency</span><span class="metric-value highlight" id="m-p99">-</span></div>
+            </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; flex: 1; min-height: 200px;">
+            <h3 style="margin: 0 0 10px 0; font-size: 1.1rem; color: #aaa; text-transform: uppercase; letter-spacing: 1px;">Live Activity Stream</h3>
+            <div id="events-container">
+                <div style="color: #888; font-style: italic;">Connecting to SSE stream...</div>
+            </div>
+        </div>
+    </div>
+
+    <div id="map"></div>
+
+    <!-- Leaflet JS -->
+    <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+    <script>
+        const API_BASE = 'http://localhost:8000';
+        
+        // 1. Initialize Map (Centered on Bangalore)
+        const map = L.map('map').setView([12.9716, 77.5946], 13);
+        
+        // CartoDB Dark Matter tile layer for that cool "command center" vibe
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+            attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
+            subdomains: 'abcd',
+            maxZoom: 19
+        }).addTo(map);
+
+        const riderMarkers = {};
+        const assignmentLines = [];
+
+        // Custom Icons for Restaurants and Delivery
+        const restaurantIcon = L.divIcon({ html: '🍔', className: 'dummy', iconSize: [24, 24] });
+        const deliveryIcon = L.divIcon({ html: '📍', className: 'dummy', iconSize: [24, 24] });
+
+        // 2. Poll for Rider Locations
+        async function fetchRiders() {
+            try {
+                const res = await fetch(`${API_BASE}/riders?limit=500`);
+                const riders = await res.json();
+                
+                riders.forEach(r => {
+                    const color = r.status === 'available' ? '#4caf50' : '#ff9800';
+                    const fillOpacity = r.status === 'available' ? 0.8 : 0.4;
+                    
+                    const tooltipContent = `<b>${r.name}</b>`;
+                    const popupContent = `
+                        <div style="font-family: monospace; color: #333; line-height: 1.4;">
+                            <strong style="font-size: 1.1em;">${r.name}</strong><br>
+                            Status: <span style="color:${color}; font-weight:bold;">${r.status.toUpperCase()}</span><br>
+                            Active Orders: <b>${r.activeOrderCount}</b><br>
+                            ID: <span style="font-size: 0.8em; color: #777;">${r.id.split('-')[0]}...</span>
+                        </div>
+                    `;
+
+                    if (!riderMarkers[r.id]) {
+                        riderMarkers[r.id] = L.circleMarker([r.currentLat, r.currentLng], {
+                            radius: 6,
+                            color: '#fff',
+                            weight: 1,
+                            fillColor: color,
+                            fillOpacity: fillOpacity
+                        })
+                        .bindTooltip(tooltipContent)
+                        .bindPopup(popupContent)
+                        .addTo(map);
+                    } else {
+                        // Animate transition slightly
+                        riderMarkers[r.id].setLatLng([r.currentLat, r.currentLng]);
+                        riderMarkers[r.id].setStyle({ fillColor: color, fillOpacity: fillOpacity });
+                        riderMarkers[r.id].setPopupContent(popupContent);
+                    }
+                });
+            } catch (err) {
+                console.error("Failed to fetch riders:", err);
+            }
+        }
+
+        // 3. Poll for Aggregated Metrics
+        async function fetchMetrics() {
+            try {
+                const res = await fetch(`${API_BASE}/metrics`);
+                const m = await res.json();
+                
+                document.getElementById('m-assigned').innerText = m.total_assigned;
+                document.getElementById('m-batched').innerText = m.batch_rate_pct.toFixed(1) + '%';
+                document.getElementById('m-avail').innerText = m.available_riders;
+                document.getElementById('m-busy').innerText = m.busy_riders;
+                document.getElementById('m-p50').innerText = m.p50_ms.toFixed(1) + 'ms';
+                document.getElementById('m-p99').innerText = m.p99_ms.toFixed(1) + 'ms';
+            } catch (err) {
+                console.error("Failed to fetch metrics:", err);
+            }
+        }
+
+        // 4. Connect to SSE Events Stream
+        const evtSource = new EventSource(`${API_BASE}/events`);
+        evtSource.onmessage = function(event) {
+            const data = JSON.parse(event.data);
+            
+            // Add Log Entry
+            const eventsDiv = document.getElementById('events-container');
+            const time = new Date().toLocaleTimeString();
+            
+            // Remove "Connecting..." message if it exists
+            if (eventsDiv.children.length === 1 && eventsDiv.children[0].innerText.includes('Connecting')) {
+                eventsDiv.innerHTML = '';
+            }
+
+            const html = `
+                <div class="log-entry">
+                    <span class="log-time">[${time}]</span>
+                    <span class="log-msg">Assigned <strong style="color: #4caf50;">${data.rider_name || 'Rider'}</strong> in <span class="log-highlight">${data.latency_ms}ms</span></span>
+                    ${data.is_batched ? '<span style="color:#ff9800; font-size:10px; border:1px solid #ff9800; padding:1px 3px; border-radius:3px;">BATCHED</span>' : ''}
+                </div>
+            `;
+            eventsDiv.insertAdjacentHTML('afterbegin', html);
+            
+            // Keep log tidy
+            if (eventsDiv.children.length > 50) {
+                eventsDiv.removeChild(eventsDiv.lastChild);
+            }
+
+            // Draw Visual Assignment Line if coordinates exist
+            if (data.rider_lat && data.restaurant_lat && data.delivery_lat) {
+                drawAssignment(data);
+                
+                // Highlight the assigned rider
+                if (riderMarkers[data.rider_id]) {
+                    const marker = riderMarkers[data.rider_id];
+                    const originalRadius = marker.options.radius;
+                    const originalWeight = marker.options.weight;
+                    const originalColor = marker.options.color;
+
+                    // Make it pulse/highlight
+                    marker.setStyle({
+                        radius: 12,
+                        weight: 4,
+                        color: '#ffeb3b' // Yellow highlight halo
+                    });
+                    
+                    // Force the popup to open so user sees who it is
+                    marker.openPopup();
+
+                    // Revert after 5 seconds (same as the drawn lines)
+                    setTimeout(() => {
+                        marker.setStyle({
+                            radius: originalRadius,
+                            weight: originalWeight,
+                            color: originalColor
+                        });
+                        marker.closePopup();
+                    }, 5000);
+                }
+            }
+        };
+
+        // Draw animated assignment on map
+        function drawAssignment(data) {
+            const rPoint = [data.rider_lat, data.rider_lng];
+            const resPoint = [data.restaurant_lat, data.restaurant_lng];
+            const delPoint = [data.delivery_lat, data.delivery_lng];
+
+            // Add Temporary Markers
+            const restMarker = L.marker(resPoint, {icon: restaurantIcon}).addTo(map);
+            const delMarker = L.marker(delPoint, {icon: deliveryIcon}).addTo(map);
+
+            // Draw Line (Rider -> Restaurant -> Delivery)
+            const polyline = L.polyline([rPoint, resPoint, delPoint], {
+                color: data.is_batched ? '#ff9800' : '#e23744', 
+                weight: 3,
+                dashArray: '5, 10',
+                opacity: 0.8
+            }).addTo(map);
+
+            // Cleanup visuals after 5 seconds to keep map clean
+            setTimeout(() => {
+                map.removeLayer(restMarker);
+                map.removeLayer(delMarker);
+                map.removeLayer(polyline);
+            }, 5000);
+        }
+
+        // 5. Trigger a simulated order
+        async function simulateOrder() {
+            // Bangalore rough bounds
+            const resLat = 12.9716 + (Math.random() - 0.5) * 0.1;
+            const resLng = 77.5946 + (Math.random() - 0.5) * 0.1;
+            // Delivery within a short radius of restaurant
+            const delLat = resLat + (Math.random() - 0.5) * 0.05;
+            const delLng = resLng + (Math.random() - 0.5) * 0.05;
+
+            try {
+                const res = await fetch(`${API_BASE}/orders`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        restaurant_lat: resLat,
+                        restaurant_lng: resLng,
+                        delivery_lat: delLat,
+                        delivery_lng: delLng
+                    })
+                });
+                
+                if(!res.ok) {
+                    const err = await res.json();
+                    console.error("Order Failed:", err);
+                    
+                    const eventsDiv = document.getElementById('events-container');
+                    const time = new Date().toLocaleTimeString();
+                    eventsDiv.insertAdjacentHTML('afterbegin', `
+                        <div class="log-entry">
+                            <span class="log-time">[${time}]</span>
+                            <span class="log-msg" style="color: #e23744;">Error: ${err.message || 'Failed to match'}</span>
+                        </div>
+                    `);
+                }
+            } catch (err) {
+                console.error("Failed to trigger order:", err);
+            }
+        }
+
+        // Start Polling Loops
+        setInterval(fetchRiders, 2000);  // Every 2 seconds
+        setInterval(fetchMetrics, 3000); // Every 3 seconds
+        
+        // Initial fetch
+        fetchRiders();
+        fetchMetrics();
+    </script>
+</body>
+</html>

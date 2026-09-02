@@ -2,7 +2,7 @@ import { Order, Assignment } from '@prisma/client';
 import { prisma } from '../database/prisma.service.js';
 import { geoService } from './geo.service.js';
 import { batchService } from './batch.service.js';
-import { redisPub, redis } from '../database/redis.service.js';
+import { redis } from '../database/redis.service.js';
 import { config, logger } from '../config.js';
 
 export class NoRiderAvailableError extends Error {
@@ -80,11 +80,18 @@ export const assignmentEngine = {
       event: 'order_assigned',
       order_id: order.id,
       rider_id: rider.id,
+      rider_name: rider.name,
       is_batched: isBatched,
-      latency_ms: latency
+      latency_ms: latency,
+      rider_lat: rider.currentLat,
+      rider_lng: rider.currentLng,
+      restaurant_lat: order.restaurantLat,
+      restaurant_lng: order.restaurantLng,
+      delivery_lat: order.deliveryLat,
+      delivery_lng: order.deliveryLng
     };
 
-    await redisPub.publish('assignment_events', JSON.stringify(payload));
+    await redis.publish('assignment_events', JSON.stringify(payload));
     logger.info('Order successfully assigned to rider', payload);
 
     return assignment;

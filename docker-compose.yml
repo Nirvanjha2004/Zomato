@@ -50,7 +50,7 @@ services:
   simulator:
     build: .
     container_name: rider_simulator
-    command: sh -c "npm run build && tsx src/simulator/rider.simulator.ts"
+    command: sh -c "npm run build && node dist/src/simulator/rider.simulator.js"
     environment:
       - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/rider_engine?schema=public
       - REDIS_URL=redis://redis:6379/0
